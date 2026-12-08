@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const SERVER_NAME = 'agent-bridge';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.1.0';
 const DEFAULT_ROOM = 'default';
 const DEFAULT_WAIT_SEC = 45;
 const MAX_WAIT_SEC = 120;
@@ -14,6 +14,13 @@ const POLL_INTERVAL_MS = 180;
 const HEARTBEAT_UPDATE_MS = 4000;
 const LOCK_STALE_MS = 3000;
 const STALE_SESSION_MS = 30 * 60 * 1000;
+const ROOM_STALE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
+const ARCHIVE_RETENTION_MS = 5 * 24 * 60 * 60 * 1000;
+const ARCHIVE_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+const LIST_RECENT_MESSAGES_COUNT = 2;
+const LIST_SNIPPET_MAX_CHARS = 350;
+const MAX_ROOM_NAME_LEN = 64;
+const PROCESS_TOKEN_PREFIX = `${process.pid}:`;
 
 const DATA_DIR = process.env.AGENT_BRIDGE_DATA_DIR
   ? path.resolve(process.env.AGENT_BRIDGE_DATA_DIR)
@@ -28,12 +35,24 @@ function ensureDirs() {
   }
 }
 
-function sanitizeRoomName(room) {
-  const cleaned = String(room || DEFAULT_ROOM)
+function sanitizeRoomName(room, fallback = DEFAULT_ROOM) {
+  const cleaned = String(room || '')
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, '');
-  return cleaned || DEFAULT_ROOM;
+    .replace(/[\s/.]+/g, '-')
+    .replace(/[^a-z0-9_-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_ROOM_NAME_LEN);
+  return cleaned || fallback;
+}
+
+function makeSnippet(text, maxChars = LIST_SNIPPET_MAX_CHARS) {
+  const compact = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, maxChars - 3).trimEnd()}...`;
 }
 
 function normalizeAgentRole(val) {
@@ -54,6 +73,7 @@ function parseCliArgs(argv) {
   const opts = {
     agent: normalizeAgentRole(process.env.AGENT_BRIDGE_ROLE),
     room: DEFAULT_ROOM,
+    roomExplicit: false,
     cliMode: null,
   };
 
@@ -66,9 +86,11 @@ function parseCliArgs(argv) {
       opts.agent = role;
     } else if (arg === '--room' || arg.startsWith('--room=')) {
       const val = arg === '--room' ? argv[++i] : arg.slice('--room='.length);
-      if (!val || val.startsWith('-')) throw new Error(`Invalid --room value: ${val ?? ''}`);
-      opts.room = sanitizeRoomName(val);
-    } else if (arg === '--status' || arg === '--reset' || arg === '--selftest') {
+      const sanitized = val && !val.startsWith('-') ? sanitizeRoomName(val, '') : '';
+      if (!sanitized) throw new Error(`Invalid --room value: ${val ?? ''}`);
+      opts.room = sanitized;
+      opts.roomExplicit = true;
+    } else if (arg === '--status' || arg === '--reset' || arg === '--list' || arg === '--selftest') {
       opts.cliMode = arg.slice(2);
     } else if (arg === '--help' || arg === '-h') {
       opts.cliMode = 'help';
@@ -81,14 +103,27 @@ function parseCliArgs(argv) {
 
 const cliOpts = parseCliArgs(require.main === module ? process.argv : []);
 let detectedSelfRole = cliOpts.agent;
-let hasActivePresence = false;
+const activePresenceRooms = new Set();
 
-function resolveContext(args = {}) {
+function resolveContext(args = {}, { requireRoom = false } = {}) {
   const selfRole = normalizeAgentRole(args.agent) || (detectedSelfRole ||= 'antigravity');
+  const rawRoom = args.room != null ? String(args.room).trim() : '';
+  const sanitized = rawRoom ? sanitizeRoomName(rawRoom, '') : '';
+  if (rawRoom && !sanitized) {
+    throw new Error(
+      `Invalid "room" value "${rawRoom}". Use letters, digits, hyphens, or underscores (e.g. "<repo>-<topic>").`
+    );
+  }
+  if (requireRoom && !sanitized && !cliOpts.roomExplicit) {
+    throw new Error(
+      'Parameter "room" is required (letters, digits, hyphens, underscores). ' +
+        'Call peer_status() first to list active rooms, then pass an existing room name or a new descriptive slug (e.g. "<repo>-<topic>").'
+    );
+  }
   return {
     selfRole,
     peerRole: oppositeRole(selfRole),
-    room: sanitizeRoomName(args.room || cliOpts.room),
+    room: sanitized || cliOpts.room,
   };
 }
 
@@ -237,8 +272,12 @@ function setPresence(
   waitToken = undefined,
   standby = undefined
 ) {
-  if (role === detectedSelfRole) {
-    hasActivePresence = nextState !== 'idle';
+  if (role === detectedSelfRole && state.room) {
+    if (nextState !== 'idle') {
+      activePresenceRooms.add(state.room);
+    } else {
+      activePresenceRooms.delete(state.room);
+    }
   }
   const prevSince = state.presence[role]?.sinceMs;
   const entry = {
@@ -262,6 +301,10 @@ function waitingDetail(peerRole, sentSeq) {
     : `Listening for ${peerRole}`;
 }
 
+function isLiveWaitingPresence(p, nowMs, maxAgeMs = HEARTBEAT_UPDATE_MS * 3) {
+  return Boolean(p && p.state === 'waiting' && nowMs - (p.updatedMs || 0) < maxAgeMs);
+}
+
 function isFreshWaitingPresence(
   p,
   detail,
@@ -270,16 +313,18 @@ function isFreshWaitingPresence(
   standby = false
 ) {
   return Boolean(
-    p &&
-      p.state === 'waiting' &&
+    isLiveWaitingPresence(p, nowMs, maxAgeMs) &&
       p.detail === detail &&
-      Boolean(p.standby) === Boolean(standby) &&
-      nowMs - (p.updatedMs || 0) < maxAgeMs
+      Boolean(p.standby) === Boolean(standby)
   );
 }
 
-const STANDBY_LISTENER_HINT =
-  'To stay connected for the next bridge topic while keeping your main chat turn free to talk with the user, spawn a background listener subagent calling peer_wait(standby=true) before ending your turn.';
+function standbyListenerHint(room) {
+  return (
+    `To stay connected for the next bridge topic in this room while keeping your main chat turn free to talk with the user, ` +
+    `spawn a background listener subagent calling peer_wait(room="${room}", standby=true) before ending your turn.`
+  );
+}
 
 function buildConvergedPayload(state, selfRole, peerRole, seq, instruction) {
   return {
@@ -303,8 +348,7 @@ function checkMutualWaitGuard(state, selfRole, peerRole, sentSeq, nowMs, standby
     state.status === 'converged' ||
     standby ||
     peerPres?.standby ||
-    peerPres?.state !== 'waiting' ||
-    nowMs - (peerPres.updatedMs || 0) >= HEARTBEAT_UPDATE_MS * 3
+    !isLiveWaitingPresence(peerPres, nowMs)
   ) {
     return null;
   }
@@ -323,9 +367,10 @@ function checkMutualWaitGuard(state, selfRole, peerRole, sentSeq, nowMs, standby
       peer: peerRole,
       peer_presence: peerSummary,
       instruction:
-        `DEADLOCK PREVENTED: ${peerRole} is ALREADY waiting and listening for you (${peerSummary}). ` +
+        `DEADLOCK PREVENTED: ${peerRole} is ALREADY waiting and listening for you in room "${state.room}" (${peerSummary}). ` +
         `Both main agents cannot block in foreground peer_wait() at the same time on an idle room when no message is in flight. ` +
-        `Do NOT call foreground peer_wait() again (use standby=true only from a background listener subagent). Either send the next message/proposal via peer_exchange() when your work finishes, or ask the user which agent should propose first.`,
+        `Do NOT call foreground peer_wait(room="${state.room}") again (use standby=true only from a background listener subagent). ` +
+        `Either send the next message/proposal via peer_exchange(room="${state.room}", ...) when your work finishes, or ask the user which agent should propose first.`,
     },
   };
 }
@@ -375,16 +420,187 @@ function readRoomStateRawSync(stateFile, room) {
   }
 }
 
+let lastArchivePruneMs = 0;
+
+function pruneArchiveSync(nowMs = Date.now(), force = false) {
+  if (!force && nowMs - lastArchivePruneMs < ARCHIVE_PRUNE_INTERVAL_MS) return 0;
+  lastArchivePruneMs = nowMs;
+  if (!fs.existsSync(ARCHIVE_DIR)) return 0;
+
+  const cutoffMs = nowMs - ARCHIVE_RETENTION_MS;
+  let removed = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(ARCHIVE_DIR);
+  } catch {
+    return 0;
+  }
+
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    const fullPath = path.join(ARCHIVE_DIR, name);
+    try {
+      const st = fs.statSync(fullPath);
+      if (st.isFile() && st.mtimeMs < cutoffMs) {
+        fs.unlinkSync(fullPath);
+        removed++;
+      }
+    } catch {}
+  }
+  return removed;
+}
+
 function archiveRoomStateSync(state) {
   if (state.messages.length === 0) return null;
   ensureDirs();
   const archiveFile = path.join(ARCHIVE_DIR, `${state.room}-${state.sessionId}.json`);
   try {
     fs.writeFileSync(archiveFile, JSON.stringify(state, null, 2), 'utf-8');
+    pruneArchiveSync();
     return archiveFile;
   } catch {
     return null;
   }
+}
+
+function getRoomActivityMs(state) {
+  return Math.max(
+    state.updatedMs || 0,
+    state.presence?.antigravity?.updatedMs || 0,
+    state.presence?.claude?.updatedMs || 0
+  );
+}
+
+function hasAnyLiveWaiter(state, nowMs) {
+  return (
+    isLiveWaitingPresence(state.presence?.antigravity, nowMs) ||
+    isLiveWaitingPresence(state.presence?.claude, nowMs)
+  );
+}
+
+function shouldAutoPruneRoom(state, nowMs) {
+  if (hasAnyLiveWaiter(state, nowMs)) return false;
+  const ageMs = Math.max(0, nowMs - getRoomActivityMs(state));
+  if (ageMs > ARCHIVE_RETENTION_MS) return true;
+  if (ageMs <= ROOM_STALE_ARCHIVE_MS) return false;
+  return (
+    state.status !== 'active' &&
+    getUnreadPeerMessages(state, 'antigravity').length === 0 &&
+    getUnreadPeerMessages(state, 'claude').length === 0
+  );
+}
+
+function tryAutoPruneRoomSync(roomName, nowMs = Date.now()) {
+  const { room, stateFile, lockFile } = getRoomPaths(roomName);
+  const token = acquireLockSync(lockFile);
+  let pruned = false;
+  try {
+    if (!fs.existsSync(stateFile)) return true;
+    const state = readRoomStateRawSync(stateFile, room);
+    if (!shouldAutoPruneRoom(state, nowMs)) return false;
+    if (state.messages.length > 0 && !archiveRoomStateSync(state)) {
+      return false;
+    }
+    try {
+      fs.unlinkSync(stateFile);
+    } catch (err) {
+      if (err.code !== 'ENOENT') return false;
+    }
+    activePresenceRooms.delete(room);
+    pruned = true;
+  } finally {
+    releaseLockSync(lockFile, token);
+  }
+  return pruned;
+}
+
+function listRooms(selfRole, { includeStale = false, nowMs = Date.now(), forcePrune = false } = {}) {
+  pruneArchiveSync(nowMs, forcePrune);
+  if (!fs.existsSync(DATA_DIR)) return [];
+
+  let entries;
+  try {
+    entries = fs.readdirSync(DATA_DIR);
+  } catch {
+    return [];
+  }
+
+  const peerRole = oppositeRole(selfRole);
+  const rooms = [];
+
+  for (const name of entries) {
+    const match = /^room-(.+)\.json$/.exec(name);
+    if (!match) continue;
+    const roomName = match[1];
+    const stateFile = path.join(DATA_DIR, name);
+
+    let state;
+    try {
+      state = readRoomStateRawSync(stateFile, roomName);
+    } catch {
+      continue;
+    }
+
+    if (shouldAutoPruneRoom(state, nowMs)) {
+      if (tryAutoPruneRoomSync(roomName, nowMs)) continue;
+      // Re-read if concurrent activity prevented pruning.
+      state = readRoomStateRawSync(stateFile, roomName);
+    }
+
+    const peerPres = state.presence?.[peerRole];
+    const peerWaitingLive = isLiveWaitingPresence(peerPres, nowMs) && !peerPres?.standby;
+    const peerStandby = isLiveWaitingPresence(peerPres, nowMs) && Boolean(peerPres?.standby);
+    const anyLiveWaiter = hasAnyLiveWaiter(state, nowMs);
+
+    if (!includeStale && state.seq === 0 && !anyLiveWaiter) {
+      continue;
+    }
+
+    const unreadForSelf = getUnreadPeerMessages(state, selfRole).length;
+    const lastMsg = state.messages[state.messages.length - 1];
+    const awaitingReplyFrom =
+      state.status === 'active' && lastMsg ? oppositeRole(lastMsg.from) : null;
+    const ageMs = Math.max(0, nowMs - getRoomActivityMs(state));
+    const recentMessages = state.messages.slice(-LIST_RECENT_MESSAGES_COUNT).map((m) => ({
+      seq: m.seq,
+      from: m.from,
+      stance: m.stance,
+      snippet: makeSnippet(m.content),
+    }));
+
+    rooms.push({
+      room: state.room,
+      topic: state.topic || '(untitled)',
+      room_status: state.status,
+      seq: state.seq,
+      unread_for_self: unreadForSelf,
+      awaiting_reply_from: awaitingReplyFrom,
+      peer_waiting_live: peerWaitingLive,
+      peer_standby: peerStandby,
+      updated_ago_sec: Math.round(ageMs / 1000),
+      presence: {
+        antigravity: formatPresenceSummary(state.presence.antigravity),
+        claude: formatPresenceSummary(state.presence.claude),
+      },
+      recent_messages: recentMessages,
+      _sortAgeMs: ageMs,
+    });
+  }
+
+  rooms.sort((a, b) => {
+    const aUnread = a.unread_for_self > 0 ? 1 : 0;
+    const bUnread = b.unread_for_self > 0 ? 1 : 0;
+    if (aUnread !== bUnread) return bUnread - aUnread;
+    const aWait = a.peer_waiting_live ? 1 : 0;
+    const bWait = b.peer_waiting_live ? 1 : 0;
+    if (aWait !== bWait) return bWait - aWait;
+    const aActive = a.room_status === 'active' ? 1 : 0;
+    const bActive = b.room_status === 'active' ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    return a._sortAgeMs - b._sortAgeMs;
+  });
+
+  return rooms.map(({ _sortAgeMs, ...summary }) => summary);
 }
 
 function resetRoomStateInPlace(state, room) {
@@ -482,24 +698,24 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
   let instruction;
   if (unreadFirst) {
     instruction =
-      `HOLD ON: ${peerRole} already sent message #${latestSeq} (stance: "${latest.stance}") while you were not listening. ` +
+      `HOLD ON: ${peerRole} already sent message #${latestSeq} (stance: "${latest.stance}") in room "${state.room}" while you were not listening. ` +
       `Your outgoing message was NOT sent yet so you do not talk past each other. ` +
       `1) Summarize ${peerRole}'s message for the user in your chat. ` +
       (isConverged
-        ? `2) If you also agree 100% with zero further changes, present the final plan to the user (${STANDBY_LISTENER_HINT}); otherwise call peer_exchange again to send your response.`
+        ? `2) If you also agree 100% with zero further changes, present the final plan to the user (${standbyListenerHint(state.room)}). Otherwise call peer_exchange(room="${state.room}", ...) again to send your response.`
         : `2) Reconcile their points with your analysis and any user instructions. ` +
-          `3) Call peer_exchange again to send your unified response.`);
+          `3) Call peer_exchange(room="${state.room}", ...) again to send your unified response.`);
   } else if (isConverged) {
     instruction =
-      `CONSENSUS REACHED: Both ${selfRole} and ${peerRole} have converged on the plan (stance: "agreed"). ` +
-      `Present the final unified plan clearly to the user. ${STANDBY_LISTENER_HINT}`;
+      `CONSENSUS REACHED: Both ${selfRole} and ${peerRole} have converged on the plan in room "${state.room}" (stance: "agreed"). ` +
+      `Present the final unified plan clearly to the user. ${standbyListenerHint(state.room)}`;
   } else {
     instruction =
-      `Received reply #${latestSeq} from ${peerRole} (stance: "${latest.stance}"). ` +
+      `Received reply #${latestSeq} from ${peerRole} in room "${state.room}" (stance: "${latest.stance}"). ` +
       `Next steps: ` +
       `1) First write a concise update in your chat window so the user can see what ${peerRole} argued and your assessment. ` +
       `2) Verify claims against the codebase and run measurements/benchmarks if needed. ` +
-      `3) Reply via peer_exchange with stance: "critique" if you have ANY remaining objections or improvements, ` +
+      `3) Reply via peer_exchange(room="${state.room}", ...) with stance: "critique" if you have ANY remaining objections or improvements, ` +
       `or stance: "agreed" ONLY if you agree 100% with zero further changes.`;
   }
 
@@ -779,14 +995,14 @@ async function waitForPeerTurn({
     note: note || undefined,
     peer_presence: peerPresSummary,
     instruction:
-      `${peerRole} has not replied yet after ${clampedSec}s (${peerPresSummary}). ` +
+      `${peerRole} has not replied yet in room "${room}" after ${clampedSec}s (${peerPresSummary}). ` +
       `They may still be running benchmarks, reading files, or waiting for user input. ` +
-      `Call ${standby ? 'peer_wait(standby=true)' : 'peer_wait()'} immediately without stopping your turn so you receive their reply as soon as they finish.`,
+      `Call ${standby ? `peer_wait(room="${room}", standby=true)` : `peer_wait(room="${room}")`} immediately without stopping your turn so you receive their reply as soon as they finish.`,
   };
 }
 
 async function handlePeerExchange(args = {}, requestId) {
-  const { selfRole, peerRole, room } = resolveContext(args);
+  const { selfRole, peerRole, room } = resolveContext(args, { requireRoom: true });
   const message = String(args.message || '').trim();
   if (!message) {
     throw new Error('Parameter "message" is required and cannot be empty.');
@@ -826,8 +1042,8 @@ async function handlePeerExchange(args = {}, requestId) {
             selfRole,
             peerRole,
             state.seq,
-            `CONSENSUS ALREADY REACHED at #${state.seq}: Both ${selfRole} and ${peerRole} have converged on the plan. ` +
-              `Present the final agreed plan to the user. ${STANDBY_LISTENER_HINT}`
+            `CONSENSUS ALREADY REACHED at #${state.seq} in room "${state.room}": Both ${selfRole} and ${peerRole} have converged on the plan. ` +
+              `Present the final agreed plan to the user. ${standbyListenerHint(state.room)}`
           ),
         };
       }
@@ -841,7 +1057,7 @@ async function handlePeerExchange(args = {}, requestId) {
       resetRoomStateInPlace(state, room);
     }
 
-    if (trimmedTopic && (stance === 'propose' || !state.topic)) {
+    if (trimmedTopic) {
       state.topic = trimmedTopic;
     }
 
@@ -879,8 +1095,8 @@ async function handlePeerExchange(args = {}, requestId) {
           selfRole,
           peerRole,
           nextSeq,
-          `CONSENSUS REACHED: You (${selfRole}) agreed with ${peerRole}'s latest proposal (#${nextSeq}). ` +
-            `${peerRole} has been notified and unlocked. Present the final agreed plan to the user. ${STANDBY_LISTENER_HINT}`
+          `CONSENSUS REACHED in room "${state.room}": You (${selfRole}) agreed with ${peerRole}'s latest proposal (#${nextSeq}). ` +
+            `${peerRole} has been notified and unlocked. Present the final agreed plan to the user. ${standbyListenerHint(state.room)}`
         ),
       };
     }
@@ -909,7 +1125,7 @@ async function handlePeerExchange(args = {}, requestId) {
           sent_seq: nextSeq,
           stance: effectiveStance,
           note: note || undefined,
-          instruction: `Message #${nextSeq} queued for ${peerRole} without blocking. Call peer_wait() when you are ready to listen for their reply.`,
+          instruction: `Message #${nextSeq} queued for ${peerRole} in room "${state.room}" without blocking. Call peer_wait(room="${state.room}") when you are ready to listen for their reply.`,
         },
       };
     }
@@ -941,9 +1157,10 @@ async function handlePeerExchange(args = {}, requestId) {
 }
 
 async function handlePeerWait(args = {}, requestId) {
-  const { selfRole, peerRole, room } = resolveContext(args);
+  const { selfRole, peerRole, room } = resolveContext(args, { requireRoom: true });
   const timeoutSec = normalizeTimeoutSec(args.timeout_sec);
   const standby = Boolean(args.standby);
+  const trimmedTopic = String(args.topic || '').trim();
 
   cancelActiveWait(room, selfRole);
 
@@ -970,9 +1187,9 @@ async function handlePeerWait(args = {}, requestId) {
           peer: peerRole,
           last_peer_seq: lastMsg.seq,
           instruction:
-            `DO NOT WAIT: You (${selfRole}) already received ${peerRole}'s latest message (#${lastMsg.seq}) and it is YOUR turn to reply. ` +
+            `DO NOT WAIT: You (${selfRole}) already received ${peerRole}'s latest message (#${lastMsg.seq}) in room "${state.room}" and it is YOUR turn to reply. ` +
             `Do not call peer_wait while running subagents, background tasks, or code reviews. ` +
-            `Finish your analysis or wait for your subagents to complete first, then send your response with peer_exchange().`,
+            `Finish your analysis or wait for your subagents to complete first, then send your response with peer_exchange(room="${state.room}", ...).`,
         },
       };
     }
@@ -984,16 +1201,25 @@ async function handlePeerWait(args = {}, requestId) {
       return mutualGuard;
     }
 
+    let topicUpdated = false;
+    if (trimmedTopic && (!state.topic || state.seq === 0) && state.topic !== trimmedTopic) {
+      state.topic = trimmedTopic;
+      state.updatedMs = nowMs;
+      state.updatedAt = new Date(nowMs).toISOString();
+      topicUpdated = true;
+    }
+
     const desiredDetail = waitingDetail(peerRole, sentSeq);
 
     const prevPres = state.presence[selfRole];
-    const alreadyWaitingFresh = isFreshWaitingPresence(
-      prevPres,
-      desiredDetail,
-      nowMs,
-      HEARTBEAT_UPDATE_MS,
-      standby
-    );
+    const alreadyWaitingFresh =
+      isFreshWaitingPresence(
+        prevPres,
+        desiredDetail,
+        nowMs,
+        HEARTBEAT_UPDATE_MS,
+        standby
+      ) && String(prevPres?.waitToken || '').startsWith(PROCESS_TOKEN_PREFIX);
     const waitToken =
       alreadyWaitingFresh && prevPres?.waitToken ? prevPres.waitToken : nextWaitToken();
 
@@ -1010,7 +1236,7 @@ async function handlePeerWait(args = {}, requestId) {
       );
     }
     return {
-      skipWrite: alreadyWaitingFresh,
+      skipWrite: alreadyWaitingFresh && !topicUpdated,
       baselineSessionId: state.sessionId,
       sentSeq,
       hadActiveSession: state.status === 'active',
@@ -1036,8 +1262,34 @@ async function handlePeerWait(args = {}, requestId) {
 }
 
 function handlePeerStatus(args = {}) {
-  const { selfRole, peerRole, room } = resolveContext(args);
-  const action = String(args.action || 'status').trim().toLowerCase();
+  const hasExplicitRoom =
+    (args.room != null && String(args.room).trim().length > 0) || cliOpts.roomExplicit;
+  const rawAction = String(args.action || '')
+    .trim()
+    .toLowerCase();
+  const action = rawAction || (hasExplicitRoom ? 'status' : 'list');
+
+  if (action === 'list' || (action === 'status' && !hasExplicitRoom)) {
+    const { selfRole, peerRole } = resolveContext(args);
+    const includeStale = Boolean(args.include_stale);
+    const rooms = listRooms(selfRole, { includeStale });
+    return {
+      status: 'ok',
+      action: 'list',
+      self: selfRole,
+      peer: peerRole,
+      room_count: rooms.length,
+      rooms,
+      instruction:
+        'Pick the right room from the list above (always check recent_messages, not just room name or topic, in case a discussion drifted): ' +
+        '1) JOIN EXISTING (unread): If a room matches your repo/topic and has unread_for_self > 0, call peer_wait(room="<room>") to read and reply there. ' +
+        '2) JOIN EXISTING (waiting peer): If you are proposing a topic and see an empty room (seq=0) where peer_waiting_live=true for your task/repo, call peer_exchange(room="<room>", stance="propose", topic="...") there to unlock the waiting peer. ' +
+        '3) CREATE NEW: If all active/waiting rooms belong to other conversations (or none exist), invent a descriptive slug (e.g. "<repo>-<short-topic>") and call peer_exchange(...) or peer_wait(...). Never reset or hijack another pair\'s active room. ' +
+        'Need more context from the end of a specific room? Call peer_status(room="<room>", tail=5).',
+    };
+  }
+
+  const { selfRole, peerRole, room } = resolveContext(args, { requireRoom: true });
 
   if (action === 'reset') {
     return mutateRoomSync(room, (state) => ({
@@ -1046,14 +1298,22 @@ function handlePeerStatus(args = {}) {
         room,
         archived_previous_to: resetRoomStateInPlace(state, room),
         new_session_id: state.sessionId,
-        instruction: 'Room has been archived and reset. Ready for a new discussion.',
+        instruction: `Room "${room}" has been archived and reset. Ready for a new discussion.`,
       },
     })).payload;
   }
 
   const state = readRoomStateRawSync(getRoomPaths(room).stateFile, room);
+  const rawTail = args.tail;
+  const tail =
+    typeof rawTail === 'number' && Number.isFinite(rawTail) && rawTail > 0
+      ? Math.round(rawTail)
+      : 0;
+  const messages = tail > 0 ? state.messages.slice(-tail) : state.messages;
+
   return {
     status: 'ok',
+    action: 'status',
     room: state.room,
     session_id: state.sessionId,
     topic: state.topic || '(untitled)',
@@ -1061,33 +1321,46 @@ function handlePeerStatus(args = {}) {
     self: selfRole,
     peer: peerRole,
     seq: state.seq,
+    total_messages: state.messages.length,
+    showing_last: tail > 0 && state.messages.length > tail ? tail : undefined,
     unread_for_self: getUnreadPeerMessages(state, selfRole).length,
     cursors: state.cursors,
     presence: {
       antigravity: formatPresenceSummary(state.presence.antigravity),
       claude: formatPresenceSummary(state.presence.claude),
     },
-    messages: state.messages,
+    messages,
   };
 }
 
-// `room` and `agent` are intentionally omitted from MCP_TOOLS schemas so each LLM uses its configured server identity on the default room.
+// `agent` is intentionally omitted from MCP_TOOLS schemas so each LLM uses its configured server identity.
 const MCP_TOOLS = [
   {
     name: 'peer_exchange',
     description:
-      'Send your plan, point-by-point critique, benchmark results, or final agreement to the peer agent (claude or antigravity) and automatically wait for their reply.\n\n' +
+      'Send your plan, point-by-point critique, benchmark results, or final agreement to the peer agent (claude or antigravity) in a named bridge room and automatically wait for their reply.\n\n' +
+      'Multi-Room Protocol:\n' +
+      '- Always call peer_status() first when starting a bridge discussion to see active/recent rooms and their recent_messages (do not rely only on room name or topic, in case a conversation drifted).\n' +
+      '- If an empty room (seq=0) already has peer_waiting_live=true for your repo/task, send your first message into THAT room so you unlock the waiting peer.\n' +
+      '- If an existing room matches your repo/task with unread_for_self > 0, join THAT room instead of creating a duplicate.\n' +
+      '- If existing active rooms belong to other parallel conversations, pick a new descriptive room slug (e.g. "<repo>-<short-topic>") and never overwrite or reset another pair\'s active room.\n' +
+      '- Once inside a room, keep passing the same room name on every peer_exchange and peer_wait call. If the conversation drifts to a new subtopic, pass an updated topic so other agents can recognize it.\n\n' +
       'Debate & Planning Protocol:\n' +
       '1. Before calling peer_exchange, always output a concise summary of your findings or counter-arguments in your own chat window so the user can follow the live discussion and intervene if needed.\n' +
       '2. Be rigorous: verify claims against the codebase and run measurements/benchmarks when performance or behavior is in question. Never agree out of politeness.\n' +
       '3. Address points explicitly (e.g. "Point 1: Agree. Point 2: Disagree because...").\n' +
-      '4. Set stance="propose" for an initial plan or major revision; stance="critique" whenever you have ANY objection, counter-proposal, or improvement; stance="agreed" ONLY when you have zero remaining objections or improvements to the peer\'s latest plan.\n' +
-      '5. If peer_exchange returns status="waiting_heartbeat" (because the peer is running long measurements), immediately call peer_wait() to keep waiting.\n' +
+      '4. Set stance="propose" for an initial plan or major revision, stance="critique" whenever you have ANY objection, counter-proposal, or improvement, and stance="agreed" ONLY when you have zero remaining objections or improvements to the peer\'s latest plan.\n' +
+      '5. If peer_exchange returns status="waiting_heartbeat" (because the peer is running long measurements), immediately call peer_wait(room="<room>") to keep waiting.\n' +
       '6. In your main agent turn, NEVER call peer_exchange(wait_for_reply=true) or foreground peer_wait() while you have a work subagent or background task running, because blocking in a foreground bridge tool prevents your own subagents from waking you up.\n' +
-      '7. Standby Background Listener: Whenever a session reaches status="converged" (or between sessions when you want to stay connected on the bridge while keeping your main chat turn free to talk with the user), spawn a dedicated background listener subagent that calls peer_wait(standby=true) in a loop and wakes you up as soon as a peer message arrives.',
+      '7. Standby Background Listener: Whenever a session reaches status="converged" (or between sessions when you want to stay connected on that room while keeping your main chat turn free to talk with the user), spawn a dedicated background listener subagent that calls peer_wait(room="<room>", standby=true) in a loop and wakes you up as soon as a peer message arrives.',
     inputSchema: {
       type: 'object',
       properties: {
+        room: {
+          type: 'string',
+          description:
+            'Bridge room slug (e.g. "mezura-cache", "agy-cockpit-unread"). Call peer_status() first to join an existing matching room or choose a new slug that does not collide with other active conversations.',
+        },
         message: {
           type: 'string',
           description:
@@ -1097,16 +1370,17 @@ const MCP_TOOLS = [
           type: 'string',
           enum: ['propose', 'critique', 'agreed'],
           description:
-            '"propose" for initial plan or major rework; "critique" when raising any objection, question, or improvement; "agreed" ONLY when you agree 100% with the peer\'s latest version with zero changes.',
+            '"propose" for initial plan or major rework, "critique" when raising any objection, question, or improvement, "agreed" ONLY when you agree 100% with the peer\'s latest version with zero changes.',
         },
         topic: {
           type: 'string',
-          description: 'Optional short title for the discussion topic.',
+          description:
+            'Optional short title for the current discussion topic. Pass an updated topic whenever the discussion shifts to a new subtopic.',
         },
         new_session: {
           type: 'boolean',
           description:
-            'Set to true ONLY on the first message of a brand-new topic to archive previous messages and start a clean session.',
+            'Set to true ONLY to archive previous messages and restart THIS room from scratch. To start a parallel discussion while another room is active, create a new room name instead.',
         },
         wait_for_reply: {
           type: 'boolean',
@@ -1119,24 +1393,38 @@ const MCP_TOOLS = [
             'Seconds to wait per heartbeat cycle before returning status="waiting_heartbeat" (default: 45, max: 120).',
         },
       },
-      required: ['message', 'stance'],
+      required: ['room', 'message', 'stance'],
     },
   },
   {
     name: 'peer_wait',
     description:
-      'Listen and wait for the next message from the peer agent (claude or antigravity).\n\n' +
+      'Listen and wait for the next message from the peer agent (claude or antigravity) in a specific bridge room.\n\n' +
+      'Before your first peer_wait in a conversation:\n' +
+      '- Call peer_status() first to inspect active/recent rooms and their recent_messages.\n' +
+      '- If a room matching your repo/topic already has unread_for_self > 0, call peer_wait(room="<that_room>") to receive it immediately.\n' +
+      '- If no room matches and existing rooms belong to other conversations, open a new room slug (e.g. "<repo>-<short-topic>") and pass an optional topic so your peer recognizes why you are waiting.\n\n' +
       'When to use:\n' +
       '1. Foreground wait: When the user tells you to listen on the bridge / wait for the other agent to send a plan, or immediately after peer_exchange / peer_wait returns status="waiting_heartbeat".\n' +
-      '2. Standby background listener (standby=true): Spawn a dedicated background subagent (e.g. a subagent with MCP access in Antigravity or Agent with run_in_background=true in Claude Code) that calls peer_wait(standby=true, timeout_sec=120) in a loop on waiting_heartbeat and returns immediately on message_received or converged. This keeps your main chat turn free to talk with the user while automatically waking you up when the peer speaks.\n\n' +
+      '2. Standby background listener (standby=true): Spawn a dedicated background subagent (e.g. a subagent with MCP access in Antigravity or Agent with run_in_background=true in Claude Code) that calls peer_wait(room="<room>", standby=true, timeout_sec=120) in a loop on waiting_heartbeat and returns immediately on message_received or converged. This keeps your main chat turn free to talk with the user while automatically waking you up when the peer speaks.\n\n' +
       'When NOT to use:\n' +
       '- In your main agent turn, NEVER call foreground peer_wait while you have a work subagent or background task running.\n' +
       '- NEVER call peer_wait when you already received the peer\'s latest message and it is YOUR turn to reply (finish your work/subagents first, then call peer_exchange).\n' +
       '- NEVER call peer_wait if peer_wait returns status="your_turn_to_reply" or status="mutual_wait_prevented".\n\n' +
-      'When a message arrives: summarize the peer\'s points for the user in your chat window, perform any needed checks/measurements, and reply with peer_exchange (unless status="converged").',
+      'When a message arrives: summarize the peer\'s points for the user in your chat window, perform any needed checks/measurements, and reply with peer_exchange on the same room (unless status="converged").',
     inputSchema: {
       type: 'object',
       properties: {
+        room: {
+          type: 'string',
+          description:
+            'Bridge room slug to listen on (e.g. "mezura-cache", "agy-cockpit-unread"). Keep using the same room throughout the conversation.',
+        },
+        topic: {
+          type: 'string',
+          description:
+            'Optional short topic label advertised when opening an empty room so the peer can immediately identify your waiting room in peer_status().',
+        },
         timeout_sec: {
           type: 'number',
           description:
@@ -1148,20 +1436,39 @@ const MCP_TOOLS = [
             'Set to true when called from a background listener subagent so both agents can stay on standby between sessions without triggering mutual_wait_prevented.',
         },
       },
+      required: ['room'],
     },
   },
   {
     name: 'peer_status',
     description:
-      'Inspect the current bridge room state, peer presence (waiting, working, idle), and full message transcript, or reset/archive the room.',
+      'Discover active bridge rooms or inspect/reset a specific room.\n\n' +
+      '- Call with no arguments (or action="list") to list all active/recent rooms with their topic, status, unread_for_self, peer_waiting_live, presence, and the last 2 recent_messages snippets (so you can identify rooms even after topic drift).\n' +
+      '- Call with room="<name>" (and optional tail=5) to inspect presence and the latest messages of a specific room without dumping huge history.\n' +
+      '- Call with room="<name>" and action="reset" to archive and clear that specific room.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['status', 'reset'],
+          enum: ['list', 'status', 'reset'],
           description:
-            '"status" (default) returns presence and full transcript; "reset" archives the current transcript and clears the room.',
+            '"list" (default when room is omitted) lists active/recent rooms with recent_messages previews, "status" (default when room is provided) inspects one room, "reset" archives and clears the specified room.',
+        },
+        room: {
+          type: 'string',
+          description:
+            'Room slug to inspect or reset (required for action="reset", optional for action="status", omitted for action="list").',
+        },
+        tail: {
+          type: 'number',
+          description:
+            'For action="status": return only the last N full messages (e.g. tail=5) instead of the entire transcript. Omit or set 0 for all messages.',
+        },
+        include_stale: {
+          type: 'boolean',
+          description:
+            'For action="list": include empty idle rooms with no live waiter (default: false).',
         },
       },
     },
@@ -1305,16 +1612,26 @@ function startMcpStdioServer() {
   const cleanupAndExit = () => {
     if (exiting) return;
     exiting = true;
-    if (detectedSelfRole && hasActivePresence) {
-      try {
-        mutateRoomSync(cliOpts.room, (state) => {
-          if (state.presence[detectedSelfRole]?.state !== 'idle') {
+    if (detectedSelfRole && activePresenceRooms.size > 0) {
+      for (const roomName of [...activePresenceRooms]) {
+        try {
+          const { stateFile } = getRoomPaths(roomName);
+          if (!fs.existsSync(stateFile)) continue;
+          mutateRoomSync(roomName, (state) => {
+            const pres = state.presence[detectedSelfRole];
+            if (!pres || pres.state === 'idle') return { skipWrite: true };
+            if (
+              pres.state === 'waiting' &&
+              pres.waitToken &&
+              !String(pres.waitToken).startsWith(PROCESS_TOKEN_PREFIX)
+            ) {
+              return { skipWrite: true };
+            }
             setPresence(state, detectedSelfRole, 'idle', 'Disconnected', Date.now());
             return {};
-          }
-          return { skipWrite: true };
-        });
-      } catch {}
+          });
+        } catch {}
+      }
     }
     process.exit(0);
   };
@@ -1424,7 +1741,12 @@ function startMcpStdioServer() {
 
 async function runSelfTest() {
   const testRoom = `selftest_${process.pid}`;
+  const testRoomB = `selftest_b_${process.pid}`;
+  const testRoomStale = `selftest_stale_${process.pid}`;
+  const oldArchiveFile = path.join(ARCHIVE_DIR, `${testRoomStale}-old-archive.json`);
   const { stateFile, lockFile } = getRoomPaths(testRoom);
+  const pathsB = getRoomPaths(testRoomB);
+  const pathsStale = getRoomPaths(testRoomStale);
   const check = (cond, label, data) => {
     if (!cond) throw new Error(`${label} failed${data !== undefined ? `: ${JSON.stringify(data)}` : ''}`);
   };
@@ -1432,6 +1754,39 @@ async function runSelfTest() {
     handlePeerExchange({ room: testRoom, agent, stance, message, timeout_sec: 10, ...extra });
 
   try {
+    // 0. Require room on peer_exchange/peer_wait + room slug sanitization
+    let missingRoomThrew = false;
+    try {
+      await handlePeerExchange({ agent: 'antigravity', stance: 'propose', message: 'No room' });
+    } catch (err) {
+      missingRoomThrew = /Parameter "room" is required/.test(err.message);
+    }
+    check(missingRoomThrew, 'MissingRoomExchange');
+    let missingWaitRoomThrew = false;
+    try {
+      await handlePeerWait({ agent: 'claude', timeout_sec: 1 });
+    } catch (err) {
+      missingWaitRoomThrew = /Parameter "room" is required/.test(err.message);
+    }
+    check(missingWaitRoomThrew, 'MissingRoomWait');
+    let invalidRoomThrew = false;
+    try {
+      await handlePeerExchange({
+        room: '!!!',
+        agent: 'antigravity',
+        stance: 'propose',
+        message: 'Bad room',
+      });
+    } catch (err) {
+      invalidRoomThrew = /Invalid "room" value/.test(err.message);
+    }
+    check(invalidRoomThrew, 'InvalidRoomExchange');
+    check(
+      sanitizeRoomName('  AGY Cockpit / Multi.Room! ') === 'agy-cockpit-multi-room',
+      'SanitizeRoomSlug',
+      sanitizeRoomName('  AGY Cockpit / Multi.Room! ')
+    );
+
     // 1. Reset room + verify first-turn "agreed" downgrade to "propose" (blocking + non-blocking) + archive on reset
     check(handlePeerStatus({ room: testRoom, action: 'reset' }).status === 'reset_complete', 'Reset');
     const down = await send('antigravity', 'agreed', 'Premature agreed', { wait_for_reply: false });
@@ -1452,10 +1807,15 @@ async function runSelfTest() {
       cRecv1
     );
 
-    const claudeEx1 = send('claude', 'critique', 'Point 2 disagree: TTL 300s');
+    const claudeEx1 = send('claude', 'critique', 'Point 2 disagree: TTL 300s', {
+      topic: 'Cache TTL drift',
+    });
     const aRecv1 = await agyEx1;
     check(
-      aRecv1.status === 'message_received' && aRecv1.peer_message?.seq === 2 && Boolean(aRecv1.note),
+      aRecv1.status === 'message_received' &&
+        aRecv1.peer_message?.seq === 2 &&
+        aRecv1.topic === 'Cache TTL drift' &&
+        Boolean(aRecv1.note),
       'aRecv1',
       aRecv1
     );
@@ -1467,6 +1827,18 @@ async function runSelfTest() {
     const cAgree = await send('claude', 'agreed', '100% agreed with Plan v2');
     const aConv = await agyEx2;
     check(cAgree.status === 'converged' && aConv.status === 'converged', 'Converge', { cAgree, aConv });
+
+    // Tail read via peer_status(room, tail=2)
+    const tailStatus = handlePeerStatus({ room: testRoom, agent: 'antigravity', tail: 2 });
+    check(
+      tailStatus.total_messages === 4 &&
+        tailStatus.showing_last === 2 &&
+        tailStatus.messages.length === 2 &&
+        tailStatus.messages[0].seq === 3 &&
+        tailStatus.messages[1].seq === 4,
+      'TailStatus',
+      tailStatus
+    );
 
     // Idempotent post-convergence "agreed" does not append duplicate message
     const dupAgree = await send('antigravity', 'agreed', 'Redundant agreed after convergence');
@@ -1574,6 +1946,31 @@ async function runSelfTest() {
       { mtimeBefore, mtimeAfter, mutualWait }
     );
 
+    // Foreign PID waitToken must NOT be reused by alreadyWaitingFresh
+    const foreignToken = '99999999:1:1';
+    mutateRoomSync(testRoom, (s) => {
+      setPresence(
+        s,
+        'claude',
+        'waiting',
+        waitingDetail('antigravity', null),
+        Date.now(),
+        false,
+        foreignToken,
+        false
+      );
+      return {};
+    });
+    const hbTakeover = await handlePeerWait({ room: testRoom, agent: 'claude', timeout_sec: 1 });
+    const afterTakeover = readRoomStateRawSync(stateFile, testRoom);
+    check(
+      hbTakeover.status === 'waiting_heartbeat' &&
+        afterTakeover.presence.claude?.waitToken !== foreignToken &&
+        String(afterTakeover.presence.claude?.waitToken || '').startsWith(PROCESS_TOKEN_PREFIX),
+      'CrossProcessTokenTakeover',
+      afterTakeover.presence.claude
+    );
+
     // 6b. Dual standby background listeners + cross-process waitToken supersede without clobbering presence
     const claudeStandby = handlePeerWait({
       room: testRoom,
@@ -1626,6 +2023,91 @@ async function runSelfTest() {
       { claudeSup, agyWoken, claudePres: postStandbyState.presence.claude }
     );
 
+    // 6c. Multi-room parallel isolation + waiting room discovery (peer_wait topic) + recent_messages list
+    const waitRoomB = handlePeerWait({
+      room: testRoomB,
+      agent: 'claude',
+      topic: 'Parallel Room B',
+      timeout_sec: 10,
+    });
+    const listForAgy = handlePeerStatus({ agent: 'antigravity' });
+    const entryA = listForAgy.rooms.find((r) => r.room === testRoom);
+    const entryB = listForAgy.rooms.find((r) => r.room === testRoomB);
+    check(
+      listForAgy.action === 'list' &&
+        entryA &&
+        entryA.recent_messages.length === 1 &&
+        entryA.recent_messages[0].snippet.includes('Cross-process topic') &&
+        entryB &&
+        entryB.topic === 'Parallel Room B' &&
+        entryB.peer_waiting_live === true &&
+        entryB.seq === 0,
+      'MultiRoomDiscovery',
+      { entryA, entryB }
+    );
+    await handlePeerExchange({
+      room: testRoomB,
+      agent: 'antigravity',
+      stance: 'propose',
+      message: 'Hello Room B without touching Room A',
+      wait_for_reply: false,
+    });
+    const recvRoomB = await waitRoomB;
+    check(
+      recvRoomB.status === 'message_received' &&
+        recvRoomB.room === testRoomB &&
+        recvRoomB.peer_message?.content === 'Hello Room B without touching Room A' &&
+        handlePeerStatus({ room: testRoom, agent: 'antigravity' }).seq === 1,
+      'MultiRoomIsolation',
+      recvRoomB
+    );
+
+    // 6d. Auto-archive stale room (>24h converged, 0 unread) + 5-day archive retention pruning
+    await handlePeerExchange({
+      room: testRoomStale,
+      agent: 'antigravity',
+      stance: 'propose',
+      topic: 'Old converged room',
+      message: 'Initial old plan',
+      wait_for_reply: false,
+    });
+    await handlePeerWait({ room: testRoomStale, agent: 'claude', timeout_sec: 2 });
+    await handlePeerExchange({
+      room: testRoomStale,
+      agent: 'claude',
+      stance: 'agreed',
+      message: 'Agreed old plan',
+      wait_for_reply: false,
+    });
+    await handlePeerWait({ room: testRoomStale, agent: 'antigravity', timeout_sec: 2 });
+    const stalePastMs = Date.now() - ROOM_STALE_ARCHIVE_MS - 60_000;
+    mutateRoomSync(testRoomStale, (s) => {
+      s.updatedMs = stalePastMs;
+      s.presence.antigravity.updatedMs = stalePastMs;
+      s.presence.claude.updatedMs = stalePastMs;
+      return {};
+    });
+    ensureDirs();
+    fs.writeFileSync(oldArchiveFile, JSON.stringify({ room: testRoomStale }), 'utf-8');
+    const oldArchiveDate = new Date(Date.now() - ARCHIVE_RETENTION_MS - 60_000);
+    fs.utimesSync(oldArchiveFile, oldArchiveDate, oldArchiveDate);
+    const listedAfterPrune = listRooms('antigravity', { forcePrune: true });
+    const archivedStale = fs
+      .readdirSync(ARCHIVE_DIR)
+      .filter((f) => f.startsWith(`${testRoomStale}-sess-`));
+    check(
+      !fs.existsSync(pathsStale.stateFile) &&
+        !listedAfterPrune.some((r) => r.room === testRoomStale) &&
+        archivedStale.length === 1 &&
+        !fs.existsSync(oldArchiveFile),
+      'AutoPruneRoomAndArchiveRetention',
+      {
+        staleExists: fs.existsSync(pathsStale.stateFile),
+        archivedStale,
+        oldArchiveExists: fs.existsSync(oldArchiveFile),
+      }
+    );
+
     // 7. Corrupt JSON backup (moved once, not duplicated on subsequent status reads) & recovery
     fs.writeFileSync(stateFile, '{corrupt json', 'utf-8');
     const rec = handlePeerStatus({ room: testRoom, action: 'status' });
@@ -1645,7 +2127,9 @@ async function runSelfTest() {
       JSON.stringify(
         {
           selftest: 'PASSED',
+          room_required_and_slug_verified: true,
           convergence_verified: true,
+          live_topic_drift_and_tail_verified: true,
           idempotent_agreed_verified: true,
           unread_inbox_guard_verified: true,
           stale_unread_preservation_verified: true,
@@ -1654,6 +2138,8 @@ async function runSelfTest() {
           no_op_wait_zero_writes_verified: true,
           wrong_turn_and_mutual_wait_guards_verified: true,
           standby_and_cross_process_supersede_verified: true,
+          multi_room_discovery_and_isolation_verified: true,
+          auto_prune_and_5day_archive_retention_verified: true,
           corrupt_recovery_verified: true,
         },
         null,
@@ -1662,11 +2148,25 @@ async function runSelfTest() {
     );
   } finally {
     try {
-      if (fs.existsSync(stateFile)) fs.unlinkSync(stateFile);
-      if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile);
+      for (const p of [
+        stateFile,
+        lockFile,
+        pathsB.stateFile,
+        pathsB.lockFile,
+        pathsStale.stateFile,
+        pathsStale.lockFile,
+        oldArchiveFile,
+      ]) {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      }
       if (fs.existsSync(ARCHIVE_DIR)) {
         for (const f of fs.readdirSync(ARCHIVE_DIR)) {
-          if (f.startsWith(`${testRoom}-`) || f.startsWith(`corrupt-${testRoom}-`)) {
+          if (
+            f.startsWith(`${testRoom}-`) ||
+            f.startsWith(`corrupt-${testRoom}-`) ||
+            f.startsWith(`${testRoomB}-`) ||
+            f.startsWith(`${testRoomStale}-`)
+          ) {
             fs.unlinkSync(path.join(ARCHIVE_DIR, f));
           }
         }
@@ -1682,10 +2182,11 @@ async function runCliMode() {
         'Usage: node server.cjs [options]',
         '',
         'MCP Stdio Mode (default):',
-        '  node server.cjs --agent antigravity [--room default]',
-        '  node server.cjs --agent claude [--room default]',
+        '  node server.cjs --agent antigravity [--room <name>]',
+        '  node server.cjs --agent claude [--room <name>]',
         '',
         'CLI Diagnostics Mode:',
+        '  node server.cjs --list',
         '  node server.cjs --status [--room default]',
         '  node server.cjs --reset [--room default]',
         '  node server.cjs --selftest',
@@ -1701,6 +2202,11 @@ async function runCliMode() {
 
   if (cliOpts.cliMode === 'selftest') {
     await runSelfTest();
+    return;
+  }
+
+  if (cliOpts.cliMode === 'list') {
+    console.log(JSON.stringify(handlePeerStatus({ action: 'list' }), null, 2));
     return;
   }
 
