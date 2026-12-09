@@ -322,7 +322,8 @@ function isFreshWaitingPresence(
 function standbyListenerHint(room) {
   return (
     `To stay connected for the next bridge topic in this room while keeping your main chat turn free to talk with the user, ` +
-    `spawn a background listener subagent calling peer_wait(room="${room}", standby=true) before ending your turn.`
+    `spawn a background listener subagent calling peer_wait(room="${room}", standby=true) before ending your turn, ` +
+    `and include the room name in the subagent's display name (e.g. Role "Bridge Listener: ${room}" in Antigravity or description "Bridge listener: ${room}" in Claude Code).`
   );
 }
 
@@ -1352,7 +1353,7 @@ const MCP_TOOLS = [
       '4. Set stance="propose" for an initial plan or major revision, stance="critique" whenever you have ANY objection, counter-proposal, or improvement, and stance="agreed" ONLY when you have zero remaining objections or improvements to the peer\'s latest plan.\n' +
       '5. If peer_exchange returns status="waiting_heartbeat" (because the peer is running long measurements), immediately call peer_wait(room="<room>") to keep waiting.\n' +
       '6. In your main agent turn, NEVER call peer_exchange(wait_for_reply=true) or foreground peer_wait() while you have a work subagent or background task running, because blocking in a foreground bridge tool prevents your own subagents from waking you up.\n' +
-      '7. Standby Background Listener: Whenever a session reaches status="converged" (or between sessions when you want to stay connected on that room while keeping your main chat turn free to talk with the user), spawn a dedicated background listener subagent that calls peer_wait(room="<room>", standby=true) in a loop and wakes you up as soon as a peer message arrives.',
+      '7. Standby Background Listener: Whenever a session reaches status="converged" (or between sessions when you want to stay connected on that room while keeping your main chat turn free to talk with the user), spawn a dedicated background listener subagent that calls peer_wait(room="<room>", standby=true) in a loop and wakes you up as soon as a peer message arrives. Always include the room name in the subagent\'s display name (e.g. Role "Bridge Listener: <room>" in Antigravity or description "Bridge listener: <room>" in Claude Code).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1406,7 +1407,7 @@ const MCP_TOOLS = [
       '- If no room matches and existing rooms belong to other conversations, open a new room slug (e.g. "<repo>-<short-topic>") and pass an optional topic so your peer recognizes why you are waiting.\n\n' +
       'When to use:\n' +
       '1. Foreground wait: When the user tells you to listen on the bridge / wait for the other agent to send a plan, or immediately after peer_exchange / peer_wait returns status="waiting_heartbeat".\n' +
-      '2. Standby background listener (standby=true): Spawn a dedicated background subagent (e.g. a subagent with MCP access in Antigravity or Agent with run_in_background=true in Claude Code) that calls peer_wait(room="<room>", standby=true, timeout_sec=120) in a loop on waiting_heartbeat and returns immediately on message_received or converged. This keeps your main chat turn free to talk with the user while automatically waking you up when the peer speaks.\n\n' +
+      '2. Standby background listener (standby=true): Spawn a dedicated background subagent (e.g. a subagent with MCP access in Antigravity or Agent with run_in_background=true in Claude Code) that calls peer_wait(room="<room>", standby=true, timeout_sec=120) in a loop on waiting_heartbeat and returns immediately on message_received or converged. Always include the room name in the subagent\'s display name (e.g. Role "Bridge Listener: <room>" in Antigravity or description "Bridge listener: <room>" in Claude Code). This keeps your main chat turn free to talk with the user while automatically waking you up when the peer speaks.\n\n' +
       'When NOT to use:\n' +
       '- In your main agent turn, NEVER call foreground peer_wait while you have a work subagent or background task running.\n' +
       '- NEVER call peer_wait when you already received the peer\'s latest message and it is YOUR turn to reply (finish your work/subagents first, then call peer_exchange).\n' +
