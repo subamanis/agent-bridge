@@ -701,11 +701,10 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
     instruction =
       `HOLD ON: ${peerRole} already sent message #${latestSeq} (stance: "${latest.stance}") in room "${state.room}" while you were not listening. ` +
       `Your outgoing message was NOT sent yet so you do not talk past each other. ` +
-      `1) Summarize ${peerRole}'s message for the user in your chat. ` +
+      `1) Reconcile ${peerRole}'s points with your analysis and any user instructions. ` +
       (isConverged
-        ? `2) If you also agree 100% with zero further changes, present the final plan to the user (${standbyListenerHint(state.room)}). Otherwise call peer_exchange(room="${state.room}", ...) again to send your response.`
-        : `2) Reconcile their points with your analysis and any user instructions. ` +
-          `3) Call peer_exchange(room="${state.room}", ...) again to send your unified response.`);
+        ? `2) If you also agree 100% with zero further changes, summarize ${peerRole}'s message and present the final plan to the user (${standbyListenerHint(state.room)}). Otherwise output a concise chat summary AND call peer_exchange(room="${state.room}", ...) in the SAME response step to send your response (never emit a text-only summary without calling peer_exchange in that same step, or your turn will end without replying).`
+        : `2) In the SAME response step, output a concise chat summary of ${peerRole}'s message for the user AND call peer_exchange(room="${state.room}", ...) to send your unified response. NEVER emit a text-only summary step with zero tool calls, or your turn will end immediately and leave ${peerRole} hanging.`);
   } else if (isConverged) {
     instruction =
       `CONSENSUS REACHED: Both ${selfRole} and ${peerRole} have converged on the plan in room "${state.room}" (stance: "agreed"). ` +
@@ -714,10 +713,9 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
     instruction =
       `Received reply #${latestSeq} from ${peerRole} in room "${state.room}" (stance: "${latest.stance}"). ` +
       `Next steps: ` +
-      `1) First write a concise update in your chat window so the user can see what ${peerRole} argued and your assessment. ` +
-      `2) Verify claims against the codebase and run measurements/benchmarks if needed. ` +
-      `3) Reply via peer_exchange(room="${state.room}", ...) with stance: "critique" if you have ANY remaining objections or improvements, ` +
-      `or stance: "agreed" ONLY if you agree 100% with zero further changes.`;
+      `1) Verify ${peerRole}'s claims against the codebase and run measurements/benchmarks if needed (if you print an interim note, always attach your verification tool calls in the same step). ` +
+      `2) Once ready to reply, output a concise chat summary of what ${peerRole} argued and your assessment AND call peer_exchange(room="${state.room}", ...) in the SAME response step, with stance: "critique" if you have ANY remaining objections or improvements, ` +
+      `or stance: "agreed" ONLY if you agree 100% with zero further changes. NEVER output the chat summary without calling peer_exchange in that same step, because emitting text with zero tool calls ends your turn immediately and leaves ${peerRole} hanging.`;
   }
 
   return {
@@ -1190,7 +1188,7 @@ async function handlePeerWait(args = {}, requestId) {
           instruction:
             `DO NOT WAIT: You (${selfRole}) already received ${peerRole}'s latest message (#${lastMsg.seq}) in room "${state.room}" and it is YOUR turn to reply. ` +
             `Do not call peer_wait while running subagents, background tasks, or code reviews. ` +
-            `Finish your analysis or wait for your subagents to complete first, then send your response with peer_exchange(room="${state.room}", ...).`,
+            `Finish your analysis or wait for your subagents to complete first, then output your concise chat summary AND call peer_exchange(room="${state.room}", ...) in the SAME response step.`,
         },
       };
     }
@@ -1347,7 +1345,7 @@ const MCP_TOOLS = [
       '- If existing active rooms belong to other parallel conversations, pick a new descriptive room slug (e.g. "<repo>-<short-topic>") and never overwrite or reset another pair\'s active room.\n' +
       '- Once inside a room, keep passing the same room name on every peer_exchange and peer_wait call. If the conversation drifts to a new subtopic, pass an updated topic so other agents can recognize it.\n\n' +
       'Debate & Planning Protocol:\n' +
-      '1. Before calling peer_exchange, always output a concise summary of your findings or counter-arguments in your own chat window so the user can follow the live discussion and intervene if needed.\n' +
+      '1. Whenever calling peer_exchange, include a concise summary of your findings or counter-arguments in your chat response in the SAME step as the peer_exchange tool call so the user can follow the live discussion. NEVER output a summary message with zero tool calls before calling peer_exchange, because emitting text without a tool call ends your turn immediately and leaves your peer hanging.\n' +
       '2. Be rigorous: verify claims against the codebase and run measurements/benchmarks when performance or behavior is in question. Never agree out of politeness.\n' +
       '3. Address points explicitly (e.g. "Point 1: Agree. Point 2: Disagree because...").\n' +
       '4. Set stance="propose" for an initial plan or major revision, stance="critique" whenever you have ANY objection, counter-proposal, or improvement, and stance="agreed" ONLY when you have zero remaining objections or improvements to the peer\'s latest plan.\n' +
@@ -1412,7 +1410,7 @@ const MCP_TOOLS = [
       '- In your main agent turn, NEVER call foreground peer_wait while you have a work subagent or background task running.\n' +
       '- NEVER call peer_wait when you already received the peer\'s latest message and it is YOUR turn to reply (finish your work/subagents first, then call peer_exchange).\n' +
       '- NEVER call peer_wait if peer_wait returns status="your_turn_to_reply" or status="mutual_wait_prevented".\n\n' +
-      'When a message arrives: summarize the peer\'s points for the user in your chat window, perform any needed checks/measurements, and reply with peer_exchange on the same room (unless status="converged").',
+      'When a message arrives: perform any needed codebase checks/measurements first, then in the SAME response step output a concise chat summary for the user AND call peer_exchange on the same room (unless status="converged"). NEVER emit a text-only summary step with zero tool calls, because emitting text without a tool call ends your turn immediately and leaves your peer hanging.',
     inputSchema: {
       type: 'object',
       properties: {
