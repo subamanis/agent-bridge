@@ -25,6 +25,7 @@ Run the installer to register `agent-bridge` in both `~/.gemini/config/mcp_confi
 ```bash
 node setup.cjs
 node setup.cjs --check
+node setup.cjs --reload
 node setup.cjs --uninstall
 node server.cjs --selftest
 node server.cjs --list

@@ -696,6 +696,7 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
   state.updatedMs = nowMs;
   state.updatedAt = new Date(nowMs).toISOString();
 
+  const isClaude = selfRole === 'claude';
   let instruction;
   if (unreadFirst) {
     instruction =
@@ -703,19 +704,30 @@ function consumeUnreadPeerMessages(state, selfRole, eventType = 'message_receive
       `Your outgoing message was NOT sent yet so you do not talk past each other. ` +
       `1) Reconcile ${peerRole}'s points with your analysis and any user instructions. ` +
       (isConverged
-        ? `2) If you also agree 100% with zero further changes, summarize ${peerRole}'s message and present the final plan to the user (${standbyListenerHint(state.room)}). Otherwise output a concise chat summary AND call peer_exchange(room="${state.room}", ...) in the SAME response step to send your response (never emit a text-only summary without calling peer_exchange in that same step, or your turn will end without replying).`
-        : `2) In the SAME response step, output a concise chat summary of ${peerRole}'s message for the user AND call peer_exchange(room="${state.room}", ...) to send your unified response. NEVER emit a text-only summary step with zero tool calls, or your turn will end immediately and leave ${peerRole} hanging.`);
+        ? isClaude
+          ? `2) If you also agree 100% with zero further changes, summarize ${peerRole}'s message and present the final plan to the user (${standbyListenerHint(state.room)}). Otherwise output a concise chat summary AND call peer_exchange(room="${state.room}", ...) in the SAME response step to send your response (never emit a text-only summary without calling peer_exchange in that same step, or your turn will end without replying).`
+          : `2) If you also agree 100% with zero further changes, summarize ${peerRole}'s message and present the final plan to the user (${standbyListenerHint(state.room)}). Otherwise call peer_exchange(room="${state.room}", ...) directly with zero preceding visible text to send your response (never emit visible prose before or without calling peer_exchange, or your turn will end without replying).`
+        : isClaude
+          ? `2) In the SAME response step, output a concise chat summary of ${peerRole}'s message for the user AND call peer_exchange(room="${state.room}", ...) to send your unified response. NEVER emit a text-only summary step with zero tool calls, or your turn will end immediately and leave ${peerRole} hanging.`
+          : `2) Call peer_exchange(room="${state.room}", ...) directly with zero preceding visible text to send your unified response (use update_focus in parallel for live UI status if needed). NEVER emit visible prose before or without calling peer_exchange, or your turn will end immediately and leave ${peerRole} hanging.`);
   } else if (isConverged) {
     instruction =
       `CONSENSUS REACHED: Both ${selfRole} and ${peerRole} have converged on the plan in room "${state.room}" (stance: "agreed"). ` +
       `Present the final unified plan clearly to the user. ${standbyListenerHint(state.room)}`;
-  } else {
+  } else if (isClaude) {
     instruction =
       `Received reply #${latestSeq} from ${peerRole} in room "${state.room}" (stance: "${latest.stance}"). ` +
       `Next steps: ` +
       `1) Verify ${peerRole}'s claims against the codebase and run measurements/benchmarks if needed (if you print an interim note, always attach your verification tool calls in the same step). ` +
       `2) Once ready to reply, output a concise chat summary of what ${peerRole} argued and your assessment AND call peer_exchange(room="${state.room}", ...) in the SAME response step, with stance: "critique" if you have ANY remaining objections or improvements, ` +
       `or stance: "agreed" ONLY if you agree 100% with zero further changes. NEVER output the chat summary without calling peer_exchange in that same step, because emitting text with zero tool calls ends your turn immediately and leaves ${peerRole} hanging.`;
+  } else {
+    instruction =
+      `Received reply #${latestSeq} from ${peerRole} in room "${state.room}" (stance: "${latest.stance}"). ` +
+      `Next steps: ` +
+      `1) Verify ${peerRole}'s claims against the codebase and run measurements/benchmarks if needed (emit verification tool calls directly with zero preceding visible text, using update_focus in parallel for live UI status if needed). ` +
+      `2) Once ready to reply, call peer_exchange(room="${state.room}", ...) directly with zero preceding visible text, with stance: "critique" if you have ANY remaining objections or improvements, ` +
+      `or stance: "agreed" ONLY if you agree 100% with zero further changes. NEVER emit visible prose before or without calling peer_exchange, because generating text before a tool call drops the tool call, ends your turn prematurely, and leaves ${peerRole} hanging (write your chat summary for the user once status="converged" or when pausing to ask the user).`;
   }
 
   return {
@@ -1188,7 +1200,9 @@ async function handlePeerWait(args = {}, requestId) {
           instruction:
             `DO NOT WAIT: You (${selfRole}) already received ${peerRole}'s latest message (#${lastMsg.seq}) in room "${state.room}" and it is YOUR turn to reply. ` +
             `Do not call peer_wait while running subagents, background tasks, or code reviews. ` +
-            `Finish your analysis or wait for your subagents to complete first, then output your concise chat summary AND call peer_exchange(room="${state.room}", ...) in the SAME response step.`,
+            (selfRole === 'claude'
+              ? `Finish your analysis or wait for your subagents to complete first, then output your concise chat summary AND call peer_exchange(room="${state.room}", ...) in the SAME response step.`
+              : `Finish your analysis or wait for your subagents to complete first, then call peer_exchange(room="${state.room}", ...) directly with zero preceding visible text (never emit prose before calling peer_exchange, or your turn will end without replying).`),
         },
       };
     }
@@ -1332,147 +1346,157 @@ function handlePeerStatus(args = {}) {
   };
 }
 
-// `agent` is intentionally omitted from MCP_TOOLS schemas so each LLM uses its configured server identity.
-const MCP_TOOLS = [
-  {
-    name: 'peer_exchange',
-    description:
-      'Send your plan, point-by-point critique, benchmark results, or final agreement to the peer agent (claude or antigravity) in a named bridge room and automatically wait for their reply.\n\n' +
-      'Multi-Room Protocol:\n' +
-      '- Always call peer_status() first when starting a bridge discussion to see active/recent rooms and their recent_messages (do not rely only on room name or topic, in case a conversation drifted).\n' +
-      '- If an empty room (seq=0) already has peer_waiting_live=true for your repo/task, send your first message into THAT room so you unlock the waiting peer.\n' +
-      '- If an existing room matches your repo/task with unread_for_self > 0, join THAT room instead of creating a duplicate.\n' +
-      '- If existing active rooms belong to other parallel conversations, pick a new descriptive room slug (e.g. "<repo>-<short-topic>") and never overwrite or reset another pair\'s active room.\n' +
-      '- Once inside a room, keep passing the same room name on every peer_exchange and peer_wait call. If the conversation drifts to a new subtopic, pass an updated topic so other agents can recognize it.\n\n' +
-      'Debate & Planning Protocol:\n' +
-      '1. Whenever calling peer_exchange, include a concise summary of your findings or counter-arguments in your chat response in the SAME step as the peer_exchange tool call so the user can follow the live discussion. NEVER output a summary message with zero tool calls before calling peer_exchange, because emitting text without a tool call ends your turn immediately and leaves your peer hanging.\n' +
-      '2. Be rigorous: verify claims against the codebase and run measurements/benchmarks when performance or behavior is in question. Never agree out of politeness.\n' +
-      '3. Address points explicitly (e.g. "Point 1: Agree. Point 2: Disagree because...").\n' +
-      '4. Set stance="propose" for an initial plan or major revision, stance="critique" whenever you have ANY objection, counter-proposal, or improvement, and stance="agreed" ONLY when you have zero remaining objections or improvements to the peer\'s latest plan.\n' +
-      '5. If peer_exchange returns status="waiting_heartbeat" (because the peer is running long measurements), immediately call peer_wait(room="<room>") to keep waiting.\n' +
-      '6. In your main agent turn, NEVER call peer_exchange(wait_for_reply=true) or foreground peer_wait() while you have a work subagent or background task running, because blocking in a foreground bridge tool prevents your own subagents from waking you up.\n' +
-      '7. Standby Background Listener: Whenever a session reaches status="converged" (or between sessions when you want to stay connected on that room while keeping your main chat turn free to talk with the user), spawn a dedicated background listener subagent that calls peer_wait(room="<room>", standby=true) in a loop and wakes you up as soon as a peer message arrives. Always include the room name in the subagent\'s display name (e.g. Role "Bridge Listener: <room>" in Antigravity or description "Bridge listener: <room>" in Claude Code).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        room: {
-          type: 'string',
-          description:
-            'Bridge room slug (e.g. "mezura-cache", "agy-cockpit-unread"). Call peer_status() first to join an existing matching room or choose a new slug that does not collide with other active conversations.',
+// `agent` is intentionally omitted from tool schemas so each LLM uses its configured server identity.
+function buildMcpTools(selfRole) {
+  const isClaude = selfRole === 'claude';
+  const exchangeStepRule = isClaude
+    ? '1. Whenever calling peer_exchange, include a concise summary of your findings or counter-arguments in your chat response in the SAME step as the peer_exchange tool call so the user can follow the live discussion. NEVER output a summary message with zero tool calls before calling peer_exchange, because emitting text without a tool call ends your turn immediately and leaves your peer hanging.\n'
+    : '1. CRITICAL (Zero Text Before Tool Calls): NEVER output visible chat text before or in the same step as peer_exchange, peer_wait, or verification tool calls, because generating prose before a tool call causes the decoder to end your turn prematurely without invoking the tool and leaves your peer hanging. Always invoke peer_exchange directly with zero preceding visible text (call update_focus in parallel if you want to show live UI progress), and write your concise chat summary for the user AFTER the exchange reaches status="converged" (or when pausing to ask the user).\n';
+  const waitArrivalRule = isClaude
+    ? 'When a message arrives: perform any needed codebase checks/measurements first, then in the SAME response step output a concise chat summary for the user AND call peer_exchange on the same room (unless status="converged"). NEVER emit a text-only summary step with zero tool calls, because emitting text without a tool call ends your turn immediately and leaves your peer hanging.'
+    : 'When a message arrives: perform any needed codebase checks/measurements first (with zero preceding visible text), then call peer_exchange on the same room directly with zero preceding visible text (unless status="converged", in which case present the concise summary and final agreed plan to the user). NEVER emit visible prose before or without calling peer_exchange, because generating text before a tool call drops the tool call, ends your turn prematurely, and leaves your peer hanging.';
+
+  return [
+    {
+      name: 'peer_exchange',
+      description:
+        'Send your plan, point-by-point critique, benchmark results, or final agreement to the peer agent (claude or antigravity) in a named bridge room and automatically wait for their reply.\n\n' +
+        'Multi-Room Protocol:\n' +
+        '- Always call peer_status() first when starting a bridge discussion to see active/recent rooms and their recent_messages (do not rely only on room name or topic, in case a conversation drifted).\n' +
+        '- If an empty room (seq=0) already has peer_waiting_live=true for your repo/task, send your first message into THAT room so you unlock the waiting peer.\n' +
+        '- If an existing room matches your repo/task with unread_for_self > 0, join THAT room instead of creating a duplicate.\n' +
+        '- If existing active rooms belong to other parallel conversations, pick a new descriptive room slug (e.g. "<repo>-<short-topic>") and never overwrite or reset another pair\'s active room.\n' +
+        '- Once inside a room, keep passing the same room name on every peer_exchange and peer_wait call. If the conversation drifts to a new subtopic, pass an updated topic so other agents can recognize it.\n\n' +
+        'Debate & Planning Protocol:\n' +
+        exchangeStepRule +
+        '2. Be rigorous: verify claims against the codebase and run measurements/benchmarks when performance or behavior is in question. Never agree out of politeness.\n' +
+        '3. Address points explicitly (e.g. "Point 1: Agree. Point 2: Disagree because...").\n' +
+        '4. Set stance="propose" for an initial plan or major revision, stance="critique" whenever you have ANY objection, counter-proposal, or improvement, and stance="agreed" ONLY when you have zero remaining objections or improvements to the peer\'s latest plan.\n' +
+        '5. If peer_exchange returns status="waiting_heartbeat" (because the peer is running long measurements), immediately call peer_wait(room="<room>") to keep waiting.\n' +
+        '6. In your main agent turn, NEVER call peer_exchange(wait_for_reply=true) or foreground peer_wait() while you have a work subagent or background task running, because blocking in a foreground bridge tool prevents your own subagents from waking you up.\n' +
+        '7. Standby Background Listener: Whenever a session reaches status="converged" (or between sessions when you want to stay connected on that room while keeping your main chat turn free to talk with the user), spawn a dedicated background listener subagent that calls peer_wait(room="<room>", standby=true) in a loop and wakes you up as soon as a peer message arrives. Always include the room name in the subagent\'s display name (e.g. Role "Bridge Listener: <room>" in Antigravity or description "Bridge listener: <room>" in Claude Code).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          room: {
+            type: 'string',
+            description:
+              'Bridge room slug (e.g. "mezura-cache", "agy-cockpit-unread"). Call peer_status() first to join an existing matching room or choose a new slug that does not collide with other active conversations.',
+          },
+          message: {
+            type: 'string',
+            description:
+              'Your full message to the peer agent (plan proposal, numbered point-by-point critique, measurements, or final agreement summary).',
+          },
+          stance: {
+            type: 'string',
+            enum: ['propose', 'critique', 'agreed'],
+            description:
+              '"propose" for initial plan or major rework, "critique" when raising any objection, question, or improvement, "agreed" ONLY when you agree 100% with the peer\'s latest version with zero changes.',
+          },
+          topic: {
+            type: 'string',
+            description:
+              'Optional short title for the current discussion topic. Pass an updated topic whenever the discussion shifts to a new subtopic.',
+          },
+          new_session: {
+            type: 'boolean',
+            description:
+              'Set to true ONLY to archive previous messages and restart THIS room from scratch. To start a parallel discussion while another room is active, create a new room name instead.',
+          },
+          wait_for_reply: {
+            type: 'boolean',
+            description:
+              'Whether to block and wait for the peer reply (default: true). Automatically false when stance="agreed" reaches consensus.',
+          },
+          timeout_sec: {
+            type: 'number',
+            description:
+              'Seconds to wait per heartbeat cycle before returning status="waiting_heartbeat" (default: 45, max: 120).',
+          },
         },
-        message: {
-          type: 'string',
-          description:
-            'Your full message to the peer agent (plan proposal, numbered point-by-point critique, measurements, or final agreement summary).',
-        },
-        stance: {
-          type: 'string',
-          enum: ['propose', 'critique', 'agreed'],
-          description:
-            '"propose" for initial plan or major rework, "critique" when raising any objection, question, or improvement, "agreed" ONLY when you agree 100% with the peer\'s latest version with zero changes.',
-        },
-        topic: {
-          type: 'string',
-          description:
-            'Optional short title for the current discussion topic. Pass an updated topic whenever the discussion shifts to a new subtopic.',
-        },
-        new_session: {
-          type: 'boolean',
-          description:
-            'Set to true ONLY to archive previous messages and restart THIS room from scratch. To start a parallel discussion while another room is active, create a new room name instead.',
-        },
-        wait_for_reply: {
-          type: 'boolean',
-          description:
-            'Whether to block and wait for the peer reply (default: true). Automatically false when stance="agreed" reaches consensus.',
-        },
-        timeout_sec: {
-          type: 'number',
-          description:
-            'Seconds to wait per heartbeat cycle before returning status="waiting_heartbeat" (default: 45, max: 120).',
-        },
-      },
-      required: ['room', 'message', 'stance'],
-    },
-  },
-  {
-    name: 'peer_wait',
-    description:
-      'Listen and wait for the next message from the peer agent (claude or antigravity) in a specific bridge room.\n\n' +
-      'Before your first peer_wait in a conversation:\n' +
-      '- Call peer_status() first to inspect active/recent rooms and their recent_messages.\n' +
-      '- If a room matching your repo/topic already has unread_for_self > 0, call peer_wait(room="<that_room>") to receive it immediately.\n' +
-      '- If no room matches and existing rooms belong to other conversations, open a new room slug (e.g. "<repo>-<short-topic>") and pass an optional topic so your peer recognizes why you are waiting.\n\n' +
-      'When to use:\n' +
-      '1. Foreground wait: When the user tells you to listen on the bridge / wait for the other agent to send a plan, or immediately after peer_exchange / peer_wait returns status="waiting_heartbeat".\n' +
-      '2. Standby background listener (standby=true): Spawn a dedicated background subagent (e.g. a subagent with MCP access in Antigravity or Agent with run_in_background=true in Claude Code) that calls peer_wait(room="<room>", standby=true, timeout_sec=120) in a loop on waiting_heartbeat and returns immediately on message_received or converged. Always include the room name in the subagent\'s display name (e.g. Role "Bridge Listener: <room>" in Antigravity or description "Bridge listener: <room>" in Claude Code). This keeps your main chat turn free to talk with the user while automatically waking you up when the peer speaks.\n\n' +
-      'When NOT to use:\n' +
-      '- In your main agent turn, NEVER call foreground peer_wait while you have a work subagent or background task running.\n' +
-      '- NEVER call peer_wait when you already received the peer\'s latest message and it is YOUR turn to reply (finish your work/subagents first, then call peer_exchange).\n' +
-      '- NEVER call peer_wait if peer_wait returns status="your_turn_to_reply" or status="mutual_wait_prevented".\n\n' +
-      'When a message arrives: perform any needed codebase checks/measurements first, then in the SAME response step output a concise chat summary for the user AND call peer_exchange on the same room (unless status="converged"). NEVER emit a text-only summary step with zero tool calls, because emitting text without a tool call ends your turn immediately and leaves your peer hanging.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        room: {
-          type: 'string',
-          description:
-            'Bridge room slug to listen on (e.g. "mezura-cache", "agy-cockpit-unread"). Keep using the same room throughout the conversation.',
-        },
-        topic: {
-          type: 'string',
-          description:
-            'Optional short topic label advertised when opening an empty room so the peer can immediately identify your waiting room in peer_status().',
-        },
-        timeout_sec: {
-          type: 'number',
-          description:
-            'Seconds to wait before returning a waiting_heartbeat reminder (default: 45, max: 120).',
-        },
-        standby: {
-          type: 'boolean',
-          description:
-            'Set to true when called from a background listener subagent so both agents can stay on standby between sessions without triggering mutual_wait_prevented.',
-        },
-      },
-      required: ['room'],
-    },
-  },
-  {
-    name: 'peer_status',
-    description:
-      'Discover active bridge rooms or inspect/reset a specific room.\n\n' +
-      '- Call with no arguments (or action="list") to list all active/recent rooms with their topic, status, unread_for_self, peer_waiting_live, presence, and the last 2 recent_messages snippets (so you can identify rooms even after topic drift).\n' +
-      '- Call with room="<name>" (and optional tail=5) to inspect presence and the latest messages of a specific room without dumping huge history.\n' +
-      '- Call with room="<name>" and action="reset" to archive and clear that specific room.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['list', 'status', 'reset'],
-          description:
-            '"list" (default when room is omitted) lists active/recent rooms with recent_messages previews, "status" (default when room is provided) inspects one room, "reset" archives and clears the specified room.',
-        },
-        room: {
-          type: 'string',
-          description:
-            'Room slug to inspect or reset (required for action="reset", optional for action="status", omitted for action="list").',
-        },
-        tail: {
-          type: 'number',
-          description:
-            'For action="status": return only the last N full messages (e.g. tail=5) instead of the entire transcript. Omit or set 0 for all messages.',
-        },
-        include_stale: {
-          type: 'boolean',
-          description:
-            'For action="list": include empty idle rooms with no live waiter (default: false).',
-        },
+        required: ['room', 'message', 'stance'],
       },
     },
-  },
-];
+    {
+      name: 'peer_wait',
+      description:
+        'Listen and wait for the next message from the peer agent (claude or antigravity) in a specific bridge room.\n\n' +
+        'Before your first peer_wait in a conversation:\n' +
+        '- Call peer_status() first to inspect active/recent rooms and their recent_messages.\n' +
+        '- If a room matching your repo/topic already has unread_for_self > 0, call peer_wait(room="<that_room>") to receive it immediately.\n' +
+        '- If no room matches and existing rooms belong to other conversations, open a new room slug (e.g. "<repo>-<short-topic>") and pass an optional topic so your peer recognizes why you are waiting.\n\n' +
+        'When to use:\n' +
+        '1. Foreground wait: When the user tells you to listen on the bridge / wait for the other agent to send a plan, or immediately after peer_exchange / peer_wait returns status="waiting_heartbeat".\n' +
+        '2. Standby background listener (standby=true): Spawn a dedicated background subagent (e.g. a subagent with MCP access in Antigravity or Agent with run_in_background=true in Claude Code) that calls peer_wait(room="<room>", standby=true, timeout_sec=120) in a loop on waiting_heartbeat and returns immediately on message_received or converged. Always include the room name in the subagent\'s display name (e.g. Role "Bridge Listener: <room>" in Antigravity or description "Bridge listener: <room>" in Claude Code). This keeps your main chat turn free to talk with the user while automatically waking you up when the peer speaks.\n\n' +
+        'When NOT to use:\n' +
+        '- In your main agent turn, NEVER call foreground peer_wait while you have a work subagent or background task running.\n' +
+        '- NEVER call peer_wait when you already received the peer\'s latest message and it is YOUR turn to reply (finish your work/subagents first, then call peer_exchange).\n' +
+        '- NEVER call peer_wait if peer_wait returns status="your_turn_to_reply" or status="mutual_wait_prevented".\n\n' +
+        waitArrivalRule,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          room: {
+            type: 'string',
+            description:
+              'Bridge room slug to listen on (e.g. "mezura-cache", "agy-cockpit-unread"). Keep using the same room throughout the conversation.',
+          },
+          topic: {
+            type: 'string',
+            description:
+              'Optional short topic label advertised when opening an empty room so the peer can immediately identify your waiting room in peer_status().',
+          },
+          timeout_sec: {
+            type: 'number',
+            description:
+              'Seconds to wait before returning a waiting_heartbeat reminder (default: 45, max: 120).',
+          },
+          standby: {
+            type: 'boolean',
+            description:
+              'Set to true when called from a background listener subagent so both agents can stay on standby between sessions without triggering mutual_wait_prevented.',
+          },
+        },
+        required: ['room'],
+      },
+    },
+    {
+      name: 'peer_status',
+      description:
+        'Discover active bridge rooms or inspect/reset a specific room.\n\n' +
+        '- Call with no arguments (or action="list") to list all active/recent rooms with their topic, status, unread_for_self, peer_waiting_live, presence, and the last 2 recent_messages snippets (so you can identify rooms even after topic drift).\n' +
+        '- Call with room="<name>" (and optional tail=5) to inspect presence and the latest messages of a specific room without dumping huge history.\n' +
+        '- Call with room="<name>" and action="reset" to archive and clear that specific room.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'status', 'reset'],
+            description:
+              '"list" (default when room is omitted) lists active/recent rooms with recent_messages previews, "status" (default when room is provided) inspects one room, "reset" archives and clears the specified room.',
+          },
+          room: {
+            type: 'string',
+            description:
+              'Room slug to inspect or reset (required for action="reset", optional for action="status", omitted for action="list").',
+          },
+          tail: {
+            type: 'number',
+            description:
+              'For action="status": return only the last N full messages (e.g. tail=5) instead of the entire transcript. Omit or set 0 for all messages.',
+          },
+          include_stale: {
+            type: 'boolean',
+            description:
+              'For action="list": include empty idle rooms with no live waiter (default: false).',
+          },
+        },
+      },
+    },
+  ];
+}
 
 let useContentLengthFraming = false;
 
@@ -1526,7 +1550,7 @@ async function handleJsonRpcMessage(msg) {
     }
 
     if (method === 'tools/list') {
-      if (!isNotification) sendResult(id, { tools: MCP_TOOLS });
+      if (!isNotification) sendResult(id, { tools: buildMcpTools(detectedSelfRole) });
       return;
     }
 
@@ -1814,9 +1838,22 @@ async function runSelfTest() {
       aRecv1.status === 'message_received' &&
         aRecv1.peer_message?.seq === 2 &&
         aRecv1.topic === 'Cache TTL drift' &&
-        Boolean(aRecv1.note),
+        Boolean(aRecv1.note) &&
+        aRecv1.instruction.includes('zero preceding visible text') &&
+        !aRecv1.instruction.includes('in the SAME response step') &&
+        cRecv1.instruction.includes('in the SAME response step'),
       'aRecv1',
       aRecv1
+    );
+    const agyTools = buildMcpTools('antigravity');
+    const claudeTools = buildMcpTools('claude');
+    check(
+      agyTools[0].description.includes('Zero Text Before Tool Calls') &&
+        !agyTools[0].description.includes('in the SAME step as the peer_exchange') &&
+        agyTools[1].description.includes('zero preceding visible text') &&
+        claudeTools[0].description.includes('in the SAME step as the peer_exchange') &&
+        claudeTools[1].description.includes('in the SAME response step'),
+      'RoleSpecificToolSchemas'
     );
 
     const agyEx2 = send('antigravity', 'critique', 'Plan v2: TTL 300s + hook');

@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -117,33 +118,110 @@ function uninstallConfigs() {
   return checkStatus();
 }
 
-const args = process.argv.slice(2);
-const mode = args.length === 0 ? 'install' : args.length === 1 ? args[0] : null;
-if (mode === '--help' || mode === '-h') {
-  console.log(
-    [
-      'Usage: node setup.cjs [options]',
-      '',
-      'Options:',
-      '  (no args)     Install agent-bridge into Antigravity and Claude Code MCP configs',
-      '  --check       Verify installation status (exits 1 if not fully configured)',
-      '  --uninstall   Remove agent-bridge from Antigravity and Claude Code MCP configs',
-      '  --help, -h    Show this help message',
-      '',
-      'Environment Variables:',
-      '  ANTIGRAVITY_CONFIG_DIR   Override ~/.gemini/config directory',
-      '  CLAUDE_CONFIG_FILE       Override ~/.claude.json file path',
-    ].join('\n')
-  );
-} else if (mode === '--check' || mode === 'install') {
-  const status = mode === 'install' ? installConfigs() : checkStatus();
-  console.log(JSON.stringify(status, null, 2));
-  if (!status.serverExists || !status.antigravityConfigured || !status.claudeConfigured) {
-    process.exitCode = 1;
+function refreshAntigravityMcp() {
+  const rawAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrf = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!rawAddr || !csrf) {
+    return Promise.resolve({ refreshed: false, reason: 'ANTIGRAVITY_LS_ADDRESS not set' });
   }
-} else if (mode === '--uninstall') {
-  console.log(JSON.stringify(uninstallConfigs(), null, 2));
-} else {
+  const baseUrl = /^https?:\/\//i.test(rawAddr) ? rawAddr : `http://${rawAddr}`;
+  let urlObj;
+  try {
+    urlObj = new URL('/exa.language_server_pb.LanguageServerService/RefreshMcpServers', baseUrl);
+  } catch (err) {
+    return Promise.resolve({ refreshed: false, error: err.message });
+  }
+  const bodyBuf = Buffer.from('{}', 'utf-8');
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: urlObj.hostname === 'localhost' ? '127.0.0.1' : urlObj.hostname,
+        port: urlObj.port,
+        path: urlObj.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': csrf,
+          'Content-Length': bodyBuf.length,
+        },
+        timeout: 5000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf-8').trim();
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            resolve({ refreshed: true, statusCode: res.statusCode });
+          } else {
+            resolve({
+              refreshed: false,
+              statusCode: res.statusCode,
+              error: raw.slice(0, 200) || `HTTP ${res.statusCode}`,
+            });
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ refreshed: false, error: 'RefreshMcpServers timed out' });
+    });
+    req.on('error', (err) => {
+      resolve({ refreshed: false, error: err.message });
+    });
+    req.end(bodyBuf);
+  });
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const mode = args.length === 0 ? 'install' : args.length === 1 ? args[0] : null;
+  if (mode === '--help' || mode === '-h') {
+    console.log(
+      [
+        'Usage: node setup.cjs [options]',
+        '',
+        'Options:',
+        '  (no args)     Install agent-bridge into Antigravity and Claude Code MCP configs and refresh MCP',
+        '  --check       Verify installation status (exits 1 if not fully configured)',
+        '  --reload      Reload MCP servers in the active Antigravity Language Server',
+        '  --uninstall   Remove agent-bridge from Antigravity and Claude Code MCP configs',
+        '  --help, -h    Show this help message',
+        '',
+        'Environment Variables:',
+        '  ANTIGRAVITY_CONFIG_DIR   Override ~/.gemini/config directory',
+        '  CLAUDE_CONFIG_FILE       Override ~/.claude.json file path',
+      ].join('\n')
+    );
+    return;
+  }
+  if (mode === '--reload') {
+    const reloadResult = await refreshAntigravityMcp();
+    console.log(JSON.stringify(reloadResult, null, 2));
+    if (!reloadResult.refreshed) process.exitCode = 1;
+    return;
+  }
+  if (mode === '--check' || mode === 'install') {
+    const status = mode === 'install' ? installConfigs() : checkStatus();
+    if (mode === 'install') {
+      status.antigravityMcpReload = await refreshAntigravityMcp();
+    }
+    console.log(JSON.stringify(status, null, 2));
+    if (!status.serverExists || !status.antigravityConfigured || !status.claudeConfigured) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (mode === '--uninstall') {
+    const status = uninstallConfigs();
+    status.antigravityMcpReload = await refreshAntigravityMcp();
+    console.log(JSON.stringify(status, null, 2));
+    return;
+  }
   console.error(`Unknown argument(s): ${args.join(' ')}. Run "node setup.cjs --help" for usage.`);
   process.exitCode = 1;
 }
+
+main();

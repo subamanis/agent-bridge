@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.cjs",
     "setup": "node setup.cjs",
+    "reload": "node setup.cjs --reload",
     "check": "node setup.cjs --check",
     "uninstall": "node setup.cjs --uninstall",
     "test": "node server.cjs --selftest",
